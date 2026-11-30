@@ -3,6 +3,7 @@ import re
 import sys
 import time
 import json
+import argparse
 import whois
 import requests
 from collections import deque
@@ -85,6 +86,7 @@ class LinkAnalyzer:
         self.enable_playwright = enable_playwright
 
         self.report = {
+            "scan_timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "target_url": self.raw_url,
             "final_url": None,
             "redirect_chain": [],
@@ -109,10 +111,9 @@ class LinkAnalyzer:
         if md_match:
             raw = md_match.group(1)
         raw = raw.strip("[]()<>\"'")
-        # Salabo drukas kļūdas kā 'https:/?', 'https:/domain.com', 'http:/domain.com'
         raw = re.sub(r"^(https?):[/\?]+", r"\1://", raw, flags=re.IGNORECASE)
         return raw
-        
+
     def _add_technology(self, name: str, category: str = "", source: str = "Lokālā analīze"):
         """Pievieno atpazīto tehnoloģiju ar drošības un konteksta skaidrojumu, novēršot dublikātus."""
         if any(t["name"].lower().startswith(name.lower()) for t in self.report["detected_technologies"]):
@@ -164,7 +165,6 @@ class LinkAnalyzer:
         """Pārbauda pilno URL un domēnu abuse.ch URLhaus ļaunatūras datubāzē (bez API atslēgas)."""
         print("[*] Pārbaudu URLhaus (abuse.ch) draudu izlūkošanas datubāzi...")
         try:
-            # 1. Pārbaudām pilno URL
             u_resp = requests.post(
                 "https://urlhaus-api.abuse.ch/v1/url/",
                 data={"url": self.raw_url},
@@ -187,7 +187,6 @@ class LinkAnalyzer:
                         f"KRITISKI (URLhaus): Saite ir reģistrēta kā ĻAUNATŪRAS avots ({threat} | Tagi: {tags})!"
                     )
 
-            # 2. Pārbaudām visu domēnu (host)
             h_resp = requests.post(
                 "https://urlhaus-api.abuse.ch/v1/host/",
                 data={"host": root_domain},
@@ -227,7 +226,6 @@ class LinkAnalyzer:
         soup = BeautifulSoup(html, "html.parser")
         path_label = urlparse(page_url).path or "/"
 
-        # 1. Slēptie <iframe>
         for iframe in soup.find_all("iframe"):
             style = (iframe.get("style") or "").replace(" ", "").lower()
             width = str(iframe.get("width") or "")
@@ -238,23 +236,17 @@ class LinkAnalyzer:
                     self.report["hidden_iframes"].append(src)
                     self.report["suspicious_patterns"].append(f"Atrasts slēpts <iframe> ({page_url}): {src}")
 
-        # 2. JavaScript statiskā parakstu pārbaude (Obfuskācija + Magecart + Conditional Redirect + ClickFix)
         js_injection_patterns = {
-            # Klasiskā obfuskācija
             r"\beval\s*\(": "Izmantota eval() funkcija (dinamiska koda izpilde)",
             r"\batob\s*\(": "Izmantota atob() (Base64 koda dekodēšana)",
             r"String\.fromCharCode": "Izmantota String.fromCharCode (simbolu maskēšana)",
             r"document\.write\s*\(": "Izmantota document.write() dinamiskai satura injekcijai",
             r"\\x[0-9a-fA-F]{2}\\x[0-9a-fA-F]{2}": "Atrastas heksadecimāli kodētas virknes (obfuskācija)",
-            # Magecart / Maksājumu karšu skimeru pazīmes
             r"new\s+Image\s*\(\s*\)\.src\s*=": "Magecart pazīme: Datu nosūtīšana caur dinamisku attēla pieprasījumu (new Image().src)",
             r"(?:card|ccnum|cvv|expiry|payment).{0,80}(?:btoa|fetch|XMLHttpRequest)": "KRITISKI (Magecart): Aizdomīga maksājumu/karšu lauku nolasīšana un kodēšana",
-            # Conditional Redirects (Nosacītās pāradresācijas meklētājiem / mobilajiem)
             r"document\.referrer.{0,60}(?:google|bing|yahoo|yandex)": "Conditional Redirect pazīme: Pārbauda apmeklētāja izcelsmi (document.referrer) no meklētājprogrammām",
             r"navigator\.userAgent.{0,60}(?:android|iphone|mobile).{0,80}(?:location\.href|window\.location)": "Conditional Redirect pazīme: Pāradresē tikai mobilās ierīces uz citu adresi",
-            # ClickFix (Viltus CAPTCHA / komandu kopēšana starpliktuvē)
             r"navigator\.clipboard\.writeText": "ClickFix pazīme: Lapa mēģina automātiski iekopēt tekstu lietotāja starpliktuvē",
-            # Cryptojacking
             r"(?:CoinHive|CryptoLoot|minero\.cc|WebAssembly\.instantiate)": "Cryptojacking pazīme: Kriptovalūtas ieguves vai WebAssembly skripts"
         }
 
@@ -272,7 +264,6 @@ class LinkAnalyzer:
                         if msg not in self.report["suspicious_patterns"]:
                             self.report["suspicious_patterns"].append(msg)
 
-        # 3. Paroļu / maksājumu formas uz nešifrētu HTTP
         for form in soup.find_all("form"):
             action = form.get("action") or ""
             if action.startswith("http://"):
@@ -507,6 +498,154 @@ class LinkAnalyzer:
         return self.report
 
 
+def format_markdown_report(rep: dict) -> str:
+    """Ģenerē strukturētu Markdown audita pārskatu eksportam."""
+    lines = [
+        "# 🛡️ Saites un Domēna Drošības Analīzes Pārskats",
+        "",
+        f"**Skenēšanas laiks:** `{rep.get('scan_timestamp', 'N/A')}`  ",
+        f"**Sākotnējais URL:** `{rep['target_url']}`  ",
+        f"**Gala URL:** `{rep['final_url']}`  ",
+        f"**Riska Verdikts:** **{rep['risk_verdict']}**  ",
+        f"**Domēna vecums:** `{rep['domain_age_days']} dienas` (Reģistrators: `{rep['registrar']}`)",
+        "",
+        "## ⚠️ Konstatētie riski un aizdomīgās pazīmes",
+    ]
+
+    if rep["suspicious_patterns"]:
+        for item in rep["suspicious_patterns"]:
+            lines.append(f"- **[!]** {item}")
+    else:
+        lines.append("- **[✓]** Tiešas ļaunprātīgas injekcijas netika atrastas.")
+
+    lines.extend([
+        "",
+        "## ☣️ URLhaus (abuse.ch) Draudu Datubāze",
+        "```json",
+        json.dumps(rep["urlhaus_data"], indent=2, ensure_ascii=False),
+        "```",
+        "",
+        "## 🔀 Pāradresāciju ķēde",
+    ])
+    for step in rep["redirect_chain"]:
+        lines.append(f"- `{step}`")
+
+    lines.extend([
+        "",
+        f"## 🕷️ Rāpuļa izstaigātās apakšlapas ({len(rep['crawled_pages'])})",
+        "| Statuss | URL | Lapas virsraksts |",
+        "| :--- | :--- | :--- |",
+    ])
+    for p in rep["crawled_pages"]:
+        safe_title = str(p["title"]).replace("|", "\\|")
+        lines.append(f"| `{p['status']}` | `{p['url']}` | {safe_title} |")
+
+    lines.extend([
+        "",
+        "## 🧩 Detektētās tehnoloģijas un skaidrojums",
+    ])
+    if rep["detected_technologies"]:
+        lines.append("| Tehnoloģija | Statuss | Avots | Skaidrojums |")
+        lines.append("| :--- | :--- | :--- | :--- |")
+        for tech in rep["detected_technologies"]:
+            lines.append(f"| **{tech['name']}** | `{tech['status']}` | {tech['source']} | {tech['explanation']} |")
+    else:
+        lines.append("_Tehnoloģijas netika atpazītas._")
+
+    if rep["playwright_data"]:
+        pw = rep["playwright_data"]
+        lines.extend([
+            "",
+            f"## 🎭 Playwright Dinamiskā Pārlūka Smilškaste (`{pw.get('platform', 'N/A')}`)",
+        ])
+        if pw.get("error"):
+            lines.append(f"- **Kļūda:** {pw['error']}")
+        elif pw.get("info"):
+            lines.append(f"- {pw['info']}")
+        else:
+            lines.append(f"- **Renderētais URL:** `{pw.get('rendered_url')}`")
+            lines.append(f"- **Lapas virsraksts:** `{pw.get('page_title')}`")
+            ext_domains = ", ".join(pw.get("external_domains_contacted", [])) or "Nav"
+            lines.append(f"- **Kontaktētie ārējie domēni:** `{ext_domains}`")
+            if pw.get("suspicious_requests"):
+                lines.append("- **Pārtvertie XHR/Fetch/POST pieprasījumi:**")
+                for r in pw["suspicious_requests"]:
+                    lines.append(f"  - `{r}`")
+            if pw.get("downloads_triggered"):
+                lines.append(f"- **Bloķētās automātiskās lejupielādes:** `{pw['downloads_triggered']}`")
+
+    if rep["external_scripts"]:
+        lines.extend([
+            "",
+            f"## 📜 Ārējie JavaScript resursi ({len(rep['external_scripts'])})",
+        ])
+        for s in rep["external_scripts"]:
+            lines.append(f"- `{s}`")
+
+    if rep["urlscan_data"]:
+        lines.extend([
+            "",
+            "## 🌐 urlscan.io Smilškastes Dati",
+            "```json",
+            json.dumps(rep["urlscan_data"], indent=2, ensure_ascii=False),
+            "```",
+        ])
+
+    return "\n".join(lines) + "\n"
+
+
+def export_report(rep: dict, output_target: str):
+    """Saglabā pārskatu .json, .md vai abos formātos (ja norādīts 'auto')."""
+    if not output_target:
+        return
+
+    saved_files = []
+
+    if output_target.lower() == "auto":
+        os.makedirs("reports", exist_ok=True)
+        domain = urlparse(rep["target_url"]).netloc.split(":")[0].replace("www.", "")
+        safe_domain = re.sub(r"[^a-zA-Z0-9_-]", "_", domain) or "scan"
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_path = os.path.join("reports", f"{safe_domain}_{ts}")
+
+        json_path = f"{base_path}.json"
+        md_path = f"{base_path}.md"
+
+        with open(json_path, "w", encoding="utf-8") as jf:
+            json.dump(rep, jf, indent=2, ensure_ascii=False)
+        with open(md_path, "w", encoding="utf-8") as mf:
+            mf.write(format_markdown_report(rep))
+
+        saved_files.extend([json_path, md_path])
+    else:
+        parent_dir = os.path.dirname(output_target)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        if output_target.lower().endswith(".md"):
+            with open(output_target, "w", encoding="utf-8") as mf:
+                mf.write(format_markdown_report(rep))
+            saved_files.append(output_target)
+        elif output_target.lower().endswith(".json"):
+            with open(output_target, "w", encoding="utf-8") as jf:
+                json.dump(rep, jf, indent=2, ensure_ascii=False)
+            saved_files.append(output_target)
+        else:
+            # Ja lietotājs nav norādījis paplašinājumu, saglabājam abus formātus
+            json_path = f"{output_target}.json"
+            md_path = f"{output_target}.md"
+            with open(json_path, "w", encoding="utf-8") as jf:
+                json.dump(rep, jf, indent=2, ensure_ascii=False)
+            with open(md_path, "w", encoding="utf-8") as mf:
+                mf.write(format_markdown_report(rep))
+            saved_files.extend([json_path, md_path])
+
+    print("💾 Pārskats eksportēts:")
+    for f in saved_files:
+        print(f"   -> {f}")
+    print()
+
+
 def print_report(rep: dict):
     print("\n" + "=" * 75)
     print("🛡️  SAITES UN DOMĒNA DROŠĪBAS ANALĪZES PĀRSKATS")
@@ -572,17 +711,29 @@ def print_report(rep: dict):
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    fast_mode = "--fast" in args
-    clean_args = [a for a in args if a != "--fast"]
+    parser = argparse.ArgumentParser(
+        description="Link Inspector — OSINT, pikšķerēšanas un ļaunatūras saišu analizators."
+    )
+    parser.add_argument("url", nargs="?", help="Pārbaudāmā saite (URL)")
+    parser.add_argument("urlscan_result", nargs="?", default=None, help="Neobligāta urlscan.io rezultāta saite (UUID)")
+    parser.add_argument("--fast", action="store_true", help="Izlaist Playwright pārlūka smilškasti ātrākai pārbaudei")
+    parser.add_argument(
+        "-o", "--output",
+        default=None,
+        help="Saglabāt pārskatu failā (.json, .md vai 'auto' mapē reports/)"
+    )
 
-    if not clean_args:
-        target = input("Ievadi pārbaudāmo saiti (URL): ").strip()
-        scan_res = None
-    else:
-        target = clean_args[0].strip()
-        scan_res = clean_args[1].strip() if len(clean_args) >= 2 else None
+    args = parser.parse_args()
 
-    analyzer = LinkAnalyzer(target, urlscan_result_url=scan_res, enable_playwright=not fast_mode)
+    target = args.url.strip() if args.url else input("Ievadi pārbaudāmo saiti (URL): ").strip()
+
+    analyzer = LinkAnalyzer(
+        target,
+        urlscan_result_url=args.urlscan_result,
+        enable_playwright=not args.fast
+    )
     result = analyzer.run()
     print_report(result)
+
+    if args.output:
+        export_report(result, args.output)
