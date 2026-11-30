@@ -17,9 +17,10 @@ A lightweight, passive cybersecurity & OSINT command-line tool built in Python t
 ## 🚀 Installation
 
 ```bash
-git clone [https://github.com/](https://github.com/)<TAVS-GITHUB-LIETOTAJVARDS>/link-inspector.git
+git clone https://github.com/cybercopdotpro/link-inspector.git
 cd link-inspector
 
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
+playwright install chromium      # Linux/Ubuntu: playwright install-deps chromium

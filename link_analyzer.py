@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse, urljoin
 from bs4 import BeautifulSoup
 
+from dynamic_scanner import DynamicSandboxScanner
+
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 TECH_KNOWLEDGE_BASE = {
@@ -67,12 +69,20 @@ TECH_KNOWLEDGE_BASE = {
 
 
 class LinkAnalyzer:
-    def __init__(self, url: str, urlscan_api_key: str = None, urlscan_result_url: str = None, max_crawl_pages: int = 25):
+    def __init__(
+        self,
+        url: str,
+        urlscan_api_key: str = None,
+        urlscan_result_url: str = None,
+        max_crawl_pages: int = 25,
+        enable_playwright: bool = True
+    ):
         cleaned = self._clean_input_url(url)
         self.raw_url = cleaned if cleaned.startswith(("http://", "https://")) else f"https://{cleaned}"
         self.urlscan_api_key = urlscan_api_key or os.getenv("URLSCAN_API_KEY")
         self.urlscan_result_url = urlscan_result_url
         self.max_crawl_pages = max_crawl_pages
+        self.enable_playwright = enable_playwright
 
         self.report = {
             "target_url": self.raw_url,
@@ -80,24 +90,29 @@ class LinkAnalyzer:
             "redirect_chain": [],
             "domain_age_days": None,
             "registrar": None,
+            "urlhaus_data": {},
             "suspicious_patterns": [],
             "detected_technologies": [],
             "crawled_pages": [],
             "external_scripts": [],
             "hidden_iframes": [],
+            "playwright_data": {},
             "urlscan_data": {},
             "risk_verdict": "ZEMS RISKS"
         }
 
     @staticmethod
     def _clean_input_url(raw: str) -> str:
-        """Iztīra nejauši iekopētas Markdown saites [url](url) un liekas atstarpes."""
+        """Iztīra Markdown saites [url](url), liekas atstarpes un biežākās protokola drukas kļūdas."""
         raw = raw.strip()
         md_match = re.match(r"^\[.*?\]\((https?://[^\s\)]+)\)$", raw)
         if md_match:
-            return md_match.group(1)
-        return raw.strip("[]()<>\"'")
-
+            raw = md_match.group(1)
+        raw = raw.strip("[]()<>\"'")
+        # Salabo drukas kļūdas kā 'https:/?', 'https:/domain.com', 'http:/domain.com'
+        raw = re.sub(r"^(https?):[/\?]+", r"\1://", raw, flags=re.IGNORECASE)
+        return raw
+        
     def _add_technology(self, name: str, category: str = "", source: str = "Lokālā analīze"):
         """Pievieno atpazīto tehnoloģiju ar drošības un konteksta skaidrojumu, novēršot dublikātus."""
         if any(t["name"].lower().startswith(name.lower()) for t in self.report["detected_technologies"]):
@@ -145,8 +160,61 @@ class LinkAnalyzer:
         except Exception as e:
             self.report["suspicious_patterns"].append(f"Neizdevās nolasīt WHOIS datus: {e}")
 
+    def check_urlhaus(self, root_domain: str):
+        """Pārbauda pilno URL un domēnu abuse.ch URLhaus ļaunatūras datubāzē (bez API atslēgas)."""
+        print("[*] Pārbaudu URLhaus (abuse.ch) draudu izlūkošanas datubāzi...")
+        try:
+            # 1. Pārbaudām pilno URL
+            u_resp = requests.post(
+                "https://urlhaus-api.abuse.ch/v1/url/",
+                data={"url": self.raw_url},
+                headers={"User-Agent": USER_AGENT},
+                timeout=8
+            )
+            if u_resp.status_code == 200:
+                u_json = u_resp.json()
+                if u_json.get("query_status") == "ok":
+                    threat = u_json.get("threat", "malware_download")
+                    tags = ", ".join(u_json.get("tags") or [])
+                    status = u_json.get("url_status", "unknown")
+                    self.report["urlhaus_data"]["url_match"] = {
+                        "status": status,
+                        "threat": threat,
+                        "tags": tags,
+                        "reference": u_json.get("urlhaus_reference")
+                    }
+                    self.report["suspicious_patterns"].append(
+                        f"KRITISKI (URLhaus): Saite ir reģistrēta kā ĻAUNATŪRAS avots ({threat} | Tagi: {tags})!"
+                    )
+
+            # 2. Pārbaudām visu domēnu (host)
+            h_resp = requests.post(
+                "https://urlhaus-api.abuse.ch/v1/host/",
+                data={"host": root_domain},
+                headers={"User-Agent": USER_AGENT},
+                timeout=8
+            )
+            if h_resp.status_code == 200:
+                h_json = h_resp.json()
+                if h_json.get("query_status") == "ok":
+                    url_count = h_json.get("url_count", 0)
+                    self.report["urlhaus_data"]["host_match"] = {
+                        "malicious_urls_count": url_count,
+                        "reference": h_json.get("urlhaus_reference")
+                    }
+                    if int(url_count) > 0:
+                        self.report["suspicious_patterns"].append(
+                            f"KRITISKI (URLhaus): Uz domēna {root_domain} ir fiksētas {url_count} ļaunprātīgas saites!"
+                        )
+
+            if not self.report["urlhaus_data"]:
+                self.report["urlhaus_data"] = {"status": "Nav atrasts URLhaus ļaunatūras sarakstos"}
+
+        except Exception as e:
+            self.report["urlhaus_data"] = {"error": f"URLhaus API savienojuma kļūda: {e}"}
+
     def _inspect_html_content(self, page_url: str, html: str, headers: dict):
-        """Analizē vienas lapas HTML/JS saturu un galvenes."""
+        """Analizē vienas lapas HTML/JS saturu un galvenes (t.sk. Magecart, ClickFix, Conditional Redirect)."""
         if "cloudflare" in headers.get("Server", "").lower():
             self._add_technology("Cloudflare", "CDN / Proxy", "HTTP galvenes")
 
@@ -157,7 +225,9 @@ class LinkAnalyzer:
                     break
 
         soup = BeautifulSoup(html, "html.parser")
+        path_label = urlparse(page_url).path or "/"
 
+        # 1. Slēptie <iframe>
         for iframe in soup.find_all("iframe"):
             style = (iframe.get("style") or "").replace(" ", "").lower()
             width = str(iframe.get("width") or "")
@@ -168,6 +238,26 @@ class LinkAnalyzer:
                     self.report["hidden_iframes"].append(src)
                     self.report["suspicious_patterns"].append(f"Atrasts slēpts <iframe> ({page_url}): {src}")
 
+        # 2. JavaScript statiskā parakstu pārbaude (Obfuskācija + Magecart + Conditional Redirect + ClickFix)
+        js_injection_patterns = {
+            # Klasiskā obfuskācija
+            r"\beval\s*\(": "Izmantota eval() funkcija (dinamiska koda izpilde)",
+            r"\batob\s*\(": "Izmantota atob() (Base64 koda dekodēšana)",
+            r"String\.fromCharCode": "Izmantota String.fromCharCode (simbolu maskēšana)",
+            r"document\.write\s*\(": "Izmantota document.write() dinamiskai satura injekcijai",
+            r"\\x[0-9a-fA-F]{2}\\x[0-9a-fA-F]{2}": "Atrastas heksadecimāli kodētas virknes (obfuskācija)",
+            # Magecart / Maksājumu karšu skimeru pazīmes
+            r"new\s+Image\s*\(\s*\)\.src\s*=": "Magecart pazīme: Datu nosūtīšana caur dinamisku attēla pieprasījumu (new Image().src)",
+            r"(?:card|ccnum|cvv|expiry|payment).{0,80}(?:btoa|fetch|XMLHttpRequest)": "KRITISKI (Magecart): Aizdomīga maksājumu/karšu lauku nolasīšana un kodēšana",
+            # Conditional Redirects (Nosacītās pāradresācijas meklētājiem / mobilajiem)
+            r"document\.referrer.{0,60}(?:google|bing|yahoo|yandex)": "Conditional Redirect pazīme: Pārbauda apmeklētāja izcelsmi (document.referrer) no meklētājprogrammām",
+            r"navigator\.userAgent.{0,60}(?:android|iphone|mobile).{0,80}(?:location\.href|window\.location)": "Conditional Redirect pazīme: Pāradresē tikai mobilās ierīces uz citu adresi",
+            # ClickFix (Viltus CAPTCHA / komandu kopēšana starpliktuvē)
+            r"navigator\.clipboard\.writeText": "ClickFix pazīme: Lapa mēģina automātiski iekopēt tekstu lietotāja starpliktuvē",
+            # Cryptojacking
+            r"(?:CoinHive|CryptoLoot|minero\.cc|WebAssembly\.instantiate)": "Cryptojacking pazīme: Kriptovalūtas ieguves vai WebAssembly skripts"
+        }
+
         for script in soup.find_all("script"):
             src = script.get("src")
             if src:
@@ -176,19 +266,13 @@ class LinkAnalyzer:
                     self.report["external_scripts"].append(full_src)
             elif script.string:
                 code = script.string
-                patterns = {
-                    r"\beval\s*\(": "Izmantota eval() funkcija (dinamiska koda izpilde)",
-                    r"\batob\s*\(": "Izmantota atob() (Base64 koda dekodēšana)",
-                    r"String\.fromCharCode": "Izmantota String.fromCharCode (simbolu maskēšana)",
-                    r"document\.write\s*\(": "Izmantota document.write() dinamiskai satura injekcijai",
-                    r"\\x[0-9a-fA-F]{2}\\x[0-9a-fA-F]{2}": "Atrastas heksadecimāli kodētas virknes (obfuskācija)"
-                }
-                for pat, desc in patterns.items():
-                    if re.search(pat, code):
-                        msg = f"Aizdomīgs inline JS kods ({urlparse(page_url).path or '/'}): {desc}"
+                for pat, desc in js_injection_patterns.items():
+                    if re.search(pat, code, re.IGNORECASE | re.DOTALL):
+                        msg = f"JS koda analīze ({path_label}): {desc}"
                         if msg not in self.report["suspicious_patterns"]:
                             self.report["suspicious_patterns"].append(msg)
 
+        # 3. Paroļu / maksājumu formas uz nešifrētu HTTP
         for form in soup.find_all("form"):
             action = form.get("action") or ""
             if action.startswith("http://"):
@@ -228,7 +312,6 @@ class LinkAnalyzer:
         visited = set()
         queue = deque([base_url])
 
-        # Pārbaudām arī robots.txt un sitemap.xml
         for meta_path in ["/robots.txt", "/sitemap.xml"]:
             try:
                 m_resp = requests.get(base_url + meta_path, headers={"User-Agent": USER_AGENT}, timeout=6)
@@ -263,7 +346,6 @@ class LinkAnalyzer:
                     if soup.title and soup.title.string:
                         title = soup.title.string.strip()[:70]
 
-                    # Savācam visas iekšējās saites <a href="...">
                     for a_tag in soup.find_all("a", href=True):
                         href = a_tag["href"].strip()
                         if href.startswith(("mailto:", "tel:", "javascript:")):
@@ -287,9 +369,23 @@ class LinkAnalyzer:
                     "title": str(e)[:60]
                 })
 
+    def run_dynamic_sandbox(self):
+        """Palaiž Playwright (Headless Chromium) dinamiskajai uzvedības analīzei."""
+        if not self.enable_playwright:
+            self.report["playwright_data"] = {"info": "Dinamiskā pārlūka analīze izlaista (--fast režīms)."}
+            return
+
+        print("[*] Palaižu Playwright (Headless Chromium) izolēto pārlūka smilškasti...")
+        scanner = DynamicSandboxScanner(self.raw_url, user_agent=USER_AGENT)
+        pw_res = scanner.scan()
+        self.report["playwright_data"] = pw_res
+
+        for finding in pw_res.get("findings", []):
+            if finding not in self.report["suspicious_patterns"]:
+                self.report["suspicious_patterns"].append(finding)
+
     def query_urlscan(self):
         """Pārbauda urlscan.io (tiešo UUID saiti, publisko arhīvu vai iesniedz ar API atslēgu)."""
-        # 0. Ja padota tieša urlscan.io/result/UUID saite
         if self.urlscan_result_url:
             uuid_match = re.search(r"([0-9a-fA-F-]{36})", self.urlscan_result_url)
             if uuid_match:
@@ -306,7 +402,6 @@ class LinkAnalyzer:
 
         domain = urlparse(self.raw_url).netloc.split(":")[0].replace("www.", "")
 
-        # 1. Publiskais Search API bez atslēgas
         if not self.urlscan_api_key:
             try:
                 print("[*] Nav API atslēgas — pārbaudu publiskos urlscan.io arhīva datus...")
@@ -328,7 +423,6 @@ class LinkAnalyzer:
                 self.report["urlscan_data"] = {"error": f"Kļūda lasot urlscan.io arhīvu: {e}"}
             return
 
-        # 2. Ja API atslēga ir pieejama — iesniedzam jaunu skenēšanu
         headers = {
             "API-Key": self.urlscan_api_key,
             "Content-Type": "application/json"
@@ -388,7 +482,7 @@ class LinkAnalyzer:
     def calculate_verdict(self):
         """Novērtē kopējo riska līmeni."""
         issues = self.report["suspicious_patterns"]
-        if any("KRITISKI" in i or "ĻAUNPRĀTĪGA" in i for i in issues):
+        if any("KRITISKI" in i or "ĻAUNPRĀTĪGA" in i or "ĻAUNATŪRAS" in i for i in issues):
             self.report["risk_verdict"] = "AUGSTS RISKS / IESPĒJAMA KRĀPNIECĪBA VAI ĻAUNATŪRA"
         elif len(issues) >= 2:
             self.report["risk_verdict"] = "VIDĒJS RISKS (Nepieciešama piesardzība)"
@@ -404,8 +498,10 @@ class LinkAnalyzer:
 
         print(f"\n🔍 Sāku saites analīzi: {self.raw_url}")
         self.check_domain_whois(root_domain)
+        self.check_urlhaus(root_domain)
         self.analyze_local_http_and_html()
         self.crawl_domain(root_domain)
+        self.run_dynamic_sandbox()
         self.query_urlscan()
         self.calculate_verdict()
         return self.report
@@ -420,6 +516,9 @@ def print_report(rep: dict):
     print(f"Riska Verdikts  : {rep['risk_verdict']}")
     print(f"Domēna vecums   : {rep['domain_age_days']} dienas (Reģistrators: {rep['registrar']})")
 
+    print("\n☣️  URLhaus (abuse.ch) Draudu Datubāze:")
+    print(f"   {json.dumps(rep['urlhaus_data'], ensure_ascii=False)}")
+
     print("\n🔀 Pāradresāciju ķēde:")
     for step in rep["redirect_chain"]:
         print(f"   • {step}")
@@ -433,7 +532,7 @@ def print_report(rep: dict):
         for item in rep["suspicious_patterns"]:
             print(f"   [!] {item}")
     else:
-        print("   [✓] Lokālajā kodā tiešas ļaunprātīgas injekcijas netika atrastas.")
+        print("   [✓] Tiešas ļaunprātīgas injekcijas netika atrastas.")
 
     print("\n🧩 Detektētās tehnoloģijas un to drošības skaidrojums:")
     if rep["detected_technologies"]:
@@ -442,6 +541,24 @@ def print_report(rep: dict):
             print(f"     └─ {tech['explanation']}")
     else:
         print("   • Tehnoloģijas netika atpazītas (lapa atgrieza tukšu saturu vai 404/403).")
+
+    if rep["playwright_data"]:
+        pw = rep["playwright_data"]
+        print(f"\n🎭 Playwright Dinamiskā Pārlūka Smilškaste (OS: {pw.get('platform', 'N/A')}):")
+        if pw.get("error"):
+            print(f"   [!] {pw['error']}")
+        elif pw.get("info"):
+            print(f"   • {pw['info']}")
+        else:
+            print(f"   • Renderētais URL   : {pw.get('rendered_url')}")
+            print(f"   • Lapas virsraksts  : {pw.get('page_title')}")
+            print(f"   • Ārējie domēni ({len(pw.get('external_domains_contacted', []))}): {', '.join(pw.get('external_domains_contacted', [])[:12]) or 'Nav'}")
+            if pw.get("suspicious_requests"):
+                print("   • Pārtvertie XHR/Fetch/POST pieprasījumi:")
+                for r in pw["suspicious_requests"][:10]:
+                    print(f"     └─ {r}")
+            if pw.get("downloads_triggered"):
+                print(f"   • Bloķētās automātiskās lejupielādes: {pw['downloads_triggered']}")
 
     if rep["external_scripts"]:
         print(f"\n📜 Ārējie JavaScript resursi ({len(rep['external_scripts'])}):")
@@ -455,13 +572,17 @@ def print_report(rep: dict):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    args = sys.argv[1:]
+    fast_mode = "--fast" in args
+    clean_args = [a for a in args if a != "--fast"]
+
+    if not clean_args:
         target = input("Ievadi pārbaudāmo saiti (URL): ").strip()
         scan_res = None
     else:
-        target = sys.argv[1].strip()
-        scan_res = sys.argv[2].strip() if len(sys.argv) >= 3 else None
+        target = clean_args[0].strip()
+        scan_res = clean_args[1].strip() if len(clean_args) >= 2 else None
 
-    analyzer = LinkAnalyzer(target, urlscan_result_url=scan_res)
+    analyzer = LinkAnalyzer(target, urlscan_result_url=scan_res, enable_playwright=not fast_mode)
     result = analyzer.run()
     print_report(result)
