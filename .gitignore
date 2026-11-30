@@ -1,0 +1,20 @@
+# venv
+.venv/
+venv/
+env/
+
+# cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# local and api
+.env
+.env.local
+
+# system files
+.DS_Store
+
+# audit files
+reports/
+*.json
